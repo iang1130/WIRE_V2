@@ -1,0 +1,309 @@
+{
+  "title": "WIRE_V2 线包路径检测 参数调参说明书",
+  "date": "2026-11-18",
+  "note": "调参顺序建议：1) 先定参数（wire_width / wire_length / endWireDirection / insert_dis / is_clockwise），它们与工件本身强相关，并且决定了输出格式；2) 再调路径级参数（ node_offset / 折角系列）；3) 最后调去噪与聚类阈值。建议在 UI 中调参，配合 savePCD=1 产生的过程点云观察各阶段效果。",
+  "params": [
+    {
+      "name": "wire_width",
+      "type": "float",
+      "default": 10.0,
+      "unit": "mm",
+      "meaning": "线包截面宽度（工件固有尺寸），参与 isOriPath 后的线包截面判定、截面面积、以及高度修正的线宽参考。",
+      "tuning": "应按实测截面宽度设置。"
+    },
+    {
+      "name": "wire_length",
+      "type": "float",
+      "default": 28.0,
+      "unit": "mm",
+      "meaning": "线包截面长度（工件固有尺寸），作用同wire_width。",
+      "tuning": "调大/调小影响与 wire_width 相同方向。应按实测截面长度设置。"
+    },
+    {
+      "name": "endWireDirection",
+      "type": "vec3",
+      "default": [0, 1, 0],
+      "unit": "方向",
+      "meaning": "端部方向向量（由中部指向端部折弯的大概方向）。决定 OBB 最长轴的正向翻转，且 splitEndClouds 判定该向量指向的一端为大端（收口/闭合段所在端），并影响路径排序方向。",
+      "tuning": "必须与工件实际摆放方位一致：指向实际的大端/折弯端。设反会导致大端、收口点、C1 闭合段落在错误一侧，point_path 分段随之错误。"
+    },
+    {
+      "name": "is_clockwise",
+      "type": "bool",
+      "default": 1,
+      "meaning": "输出闭环路径在 XY 平面投影的旋转方向（右手定则：+Z 看为顺时针=1，逆时针=0）。",
+      "tuning": "按机器人/下游走线方向设置；方向反了时取反即可，不改其他参数。"
+    },
+    {
+      "name": "mean_filter_window_size",
+      "type": "int",
+      "default": 3,
+      "meaning": "最后输出时的路径均值滤波半窗口大小（0 表示不滤波）。",
+      "tuning": "调大→路径更平滑，但折角等细节可能被磨圆；调小→更贴近原始点，抗噪声弱。"
+    },
+    {
+      "name": "insert_dis",
+      "type": "float",
+      "default": 15.0,
+      "unit": "mm",
+      "meaning": "路径插值间距：等弧长样条重采样的目标点距。同时作为 LCL 分段的距离标签阈值（×1.5）。",
+      "tuning": "调小→路径点数更多更密、轮廓更精细；调大→点数更少更粗糙。"
+    },
+    {
+      "name": "is_statistical_filter",
+      "type": "bool",
+      "default": 1,
+      "meaning": "是否对线包点云做随机+体素+统计组合滤波去噪。",
+      "tuning": "开启→点云更干净、路径更稳，但耗时增加；关闭→速度快，噪声多时路径可能抖动。当点云扫描效果较好时，建议关闭，存在反光噪声时打开。"
+    },
+    {
+      "name": "node_offset",
+      "type": "int",
+      "default": 5,
+      "meaning": "LCL 分段节点偏移量：正数把 L1 末尾、L2 开头的若干点划归闭合段 C1 即正数时增加闭合段长度。",
+      "tuning": "调大→L1/L2 变短、C1 变长（节点向直线段偏移）；调小→L1/L2 变长、C1 变长（节点向闭合段（弯折段）偏移）。"
+    },
+    {
+      "name": "zigzag_correct_k",
+      "type": "int",
+      "default": 10,
+      "meaning": "折角修正：把折点（直线段端点）附近最近的 k 个路径点沿折点连线拉向折点。",
+      "tuning": "调大→修正影响范围更大，折角更尖锐；调小→只修正折点周围极近的点。"
+    },
+    {
+      "name": "zigzag_correct_param",
+      "type": "float",
+      "default": 0.5,
+      "meaning": "折角（直线段端点）修正强度：0=路径原位不动，1=完全拉到折点，0.5=中点（线性插值），值要大于等于 0 且小于 1 （不能等于1）。",
+      "tuning": "调大→折角被拉得越尖（接近真实折点）；调小→越接近原路径。"
+    },
+    {
+      "name": "zigzag_correct_strength",
+      "type": "float",
+      "default": 0.5,
+      "meaning": "折点平面投影修正强度：把折点投影到路径点云拟合平面（RANSAC+PCA），0=保留原折点，1=投影到垂足，值在 [0, 1] 范围内。",
+      "tuning": "调大→折点越贴近拟合平面（抑制离面噪声）；调小→保留原始折点位置。"
+    },
+    {
+      "name": "zigzag_radius",
+      "type": "float",
+      "default": 80.0,
+      "unit": "mm",
+      "meaning": "折点检测半径（按点间距 10mm 换算半窗口 r=radius/10）。",
+      "tuning": "调大→检测窗口更大，理论精度更高，但是对于小线圈可能折角较小，如果折点距离识别线圈端部小于zigzag_radius，会识别失败；调小→检测小线圈。"
+    },
+    {
+      "name": "zigzag_max_bend_dist",
+      "type": "float",
+      "default": 15.0,
+      "unit": "mm",
+      "meaning": "折点筛选：两侧直线公垂线中点（两条边交点）距识别折角点最大距离，超过则删除该折点。",
+      "tuning": "调大→允许折点偏离识别路径更远；调小→更严格，折点偏离稍大即被删，不进行后续优化（折角修正等）。"
+    },
+    {
+      "name": "zigzag_angle_min",
+      "type": "float",
+      "default": 115.0,
+      "unit": "度",
+      "meaning": "折角下限：折角（线包内侧角）小于该值则删除折点。",
+      "tuning": "调大→只保留更平缓的折角；调小→尖锐折角也保留。"
+    },
+    {
+      "name": "zigzag_angle_max",
+      "type": "float",
+      "default": 155.0,
+      "unit": "度",
+      "meaning": "折角上限：折角大于该值（过于平缓）则删除折点。",
+      "tuning": "调小→只保留更尖锐的折角；调大→平缓弯也保留。与 zigzag_angle_min 共同构成折角有效区间。"
+    },
+    {
+      "name": "rect_angle_tol",
+      "type": "float",
+      "default": 30.0,
+      "unit": "度",
+      "meaning": "点分配路径（point_path）矩形判定：4 个折点构成的四边形 4 个内角与 90° 的偏差容差，全部在容差内才输出 39 点，否则输出空点云。",
+      "tuning": "调大→矩形判定更容易通过（更易输出 39 点）；调小→判定更严格（可能输出 0 点）。"
+    },
+    {
+      "name": "voxel_size",
+      "type": "float",
+      "default": 1.0,
+      "unit": "mm",
+      "meaning": "线包点云体素降采样大小（预处理另用 3×voxel_size 降采样）。",
+      "tuning": "调大→点数少、速度快、细节（薄壁/细线）可能丢失；调小→精度高、耗时增加；调节时要同步调节后续参数，不建议大幅度调节。"
+    },
+    {
+      "name": "plane_distance",
+      "type": "float",
+      "default": 10.0,
+      "unit": "mm",
+      "meaning": "台面平面分割距离阈值：RANSAC 拟合台面后，距平面在此范围内的点视为台面点（工作台）。",
+      "tuning": "调大→更多台面附近的点被剥离（线包贴近台面时慎调大，可能误删线包底部）；调小→只剥离紧贴台面的点。"
+    },
+    {
+      "name": "cluster_tolerance",
+      "type": "float",
+      "default": 8.0,
+      "unit": "mm",
+      "meaning": "去噪后整体点云的欧氏聚类容差。将距离小于该值的点合并为一个簇。",
+      "tuning": "调大→相距较远的簇被合并（线包断口被连上，但干扰也可能并入）；调小→只合并紧邻的点。"
+    },
+    {
+      "name": "min_cluster_size",
+      "type": "int",
+      "default": 1000,
+      "meaning": "去噪后整体点云的欧氏聚类最小点数：小于该值的簇视为噪声丢弃。",
+      "tuning": "调大→过滤更多小干扰簇；调小→保留小簇（线包本身很小时需调小）。"
+    },
+    {
+      "name": "cut_distance",
+      "type": "float",
+      "default": 5.0,
+      "unit": "mm",
+      "meaning": "切片平面间距：沿轴线等距切片的间隔。",
+      "tuning": "调小→切片更多更细，路径采样更密；调大→切片少，路径更粗。"
+    },
+    {
+      "name": "in_cut_plane_distance",
+      "type": "float",
+      "default": 2.5,
+      "unit": "mm",
+      "meaning": "切片平面内点距离：距切片平面在此范围内的点纳入该切片。",
+      "tuning": "调大→每个切片包含更多点（更厚）；调小→切片更薄更准。"
+    },
+    {
+      "name": "statistical_mean_k",
+      "type": "int",
+      "default": 15,
+      "meaning": "统计滤波近邻点数：计算每个点与 k 近邻平均距离的邻域大小。",
+      "tuning": "调大→邻域更大，离群点判定更宏观；调小→局部判定，小噪声也被剔除。"
+    },
+    {
+      "name": "statistical_std_dev_mul",
+      "type": "float",
+      "default": 1.2,
+      "meaning": "统计滤波标准差倍数阈值：平均距离超过 均值+k×标准差 的点被剔除。",
+      "tuning": "调大→保留更多点（去噪弱）；调小→剔除更激进（可能误删线包边缘点）。"
+    },
+    {
+      "name": "same_side_min_ratio",
+      "type": "float",
+      "default": 0.6,
+      "meaning": "isOriPath 截面判定：切片内同侧点最小比例，判定切片是否构成线包截面。",
+      "tuning": "调大→截面判定更严格（截面点更需集中在带包一侧）；调小→更宽松。"
+    },
+    {
+      "name": "cluster_tolerance_find_ori",
+      "type": "float",
+      "default": 60.0,
+      "unit": "mm",
+      "meaning": "findOriPath 寻找原始带包时的聚类容差（切片内）。",
+      "tuning": "夹具附近有较大干扰→调大（如 60、70甚至更大）可把干扰并入大簇后剔除；线圈小、干扰少→调小（如 20）提高精度。"
+    },
+    {
+      "name": "min_cluster_size_find_ori",
+      "type": "int",
+      "default": 15,
+      "meaning": "findOriPath 最小聚类大小（默认 0.05×wire_width×wire_length；截面 30×10 时建议 15），即带包截面点数最少点。",
+      "tuning": "调大→去除小截面簇（细小分支可能丢失）；调小→保留更小截面。"
+    },
+    {
+      "name": "max_cluster_size_find_ori",
+      "type": "int",
+      "default": 250,
+      "meaning": "findOriPath 最大聚类大小：超过该值的簇视为干扰（如夹具）丢弃，即带包截面点数最多点。",
+      "tuning": "调小→干扰簇更易被排除，但线包截面本身较大时会被误删。"
+    },
+    {
+      "name": "plane_seg_distance_threshold",
+      "type": "float",
+      "default": 20.0,
+      "unit": "mm",
+      "meaning": "两条路径分割（planeSegCloud）时，距 OBB 分割面在此距离内的点被丢弃（避免分叉点归属不清），即丢弃距离中心竖平面阈值小于该值的点。",
+      "tuning": "调大→分割更干净但丢点更多（闭合段区域可能被削）；调小→保留更多点但分叉归属可能出错，建议调大，因为后续有专门的闭合段路径求解函数。"
+    },
+    {
+      "name": "connect_cluster_tolerance",
+      "type": "float",
+      "default": 90.0,
+      "unit": "mm",
+      "meaning": "聚类连接：路径内聚类间的距离阈值，超过该距离不桥接，此值用于桥接夹具段失去的路径。",
+      "tuning": "调大→更远的断口也被桥接（路径更完整，但可能错误连接相邻分支）；调小→只连接近距离断口。"
+    },
+    {
+      "name": "connect_min_cluster_size",
+      "type": "int",
+      "default": 1,
+      "meaning": "聚类连接：参与桥接的离散路径的最小聚类点数，小于该值的簇忽略。",
+      "tuning": "调大→忽略更小的碎簇。"
+    },
+    {
+      "name": "connect_insert_dis",
+      "type": "float",
+      "default": 10.0,
+      "unit": "mm",
+      "meaning": "聚类连接：桥接段的线性插值间距。如果夹角距离折角较近，可以插入一些点，以避免折角处均值滤波导致折角过分变缓。",
+      "tuning": "调小→桥接点更密；调大→桥接点更疏。"
+    },
+    {
+      "name": "connect_check_k",
+      "type": "int",
+      "default": 3,
+      "meaning": "聚类连接：桥接前边界校验的最近点数（≤0 则不校验）。校验候选聚类边界 k 点是否密集，异常则不桥接。",
+      "tuning": "调大→校验更严格（边界点必须更密集才允许桥接）；设 0 关闭校验，桥接更激进。"
+    },
+    {
+      "name": "connect_check_max_dist",
+      "type": "float",
+      "default": 15.0,
+      "unit": "mm",
+      "meaning": "聚类连接：边界校验点彼此最大距离阈值。",
+      "tuning": "调小→要求边界更密集（更难通过校验，桥接更保守）；调大→更容易通过。"
+    },
+    {
+      "name": "remove_plane_distance",
+      "type": "float",
+      "default": 50.0,
+      "unit": "mm",
+      "meaning": "平面过滤阈值：正数去除平面下方距离大于该值的点；负数去除平面上方距离大于 |值| 的点；0 保留平面上方及平面上的点。规定Z+方向为上。",
+      "tuning": "台面有干扰（如支撑结构）→设置正值或设为负值去除下方或上方干扰；干扰少→可调大（只去除远处的干扰）。"
+    },
+    {
+      "name": "remove_plane_fit_threshold",
+      "type": "float",
+      "default": 0.0,
+      "unit": "mm",
+      "meaning": "水平面 RANSAC 拟合阈值：为 0 时不进行该过滤；线圈下方有较多干扰时打开。配合remove_plane_distance使用。",
+      "tuning": "打开时建议 10：拟合水平面后再做 remove_plane_distance 过滤，可消除线圈下方的杂乱干扰。"
+    },
+    {
+      "name": "largest_end_filter_hw_main",
+      "type": "int",
+      "default": 2,
+      "meaning": "闭合端质心点云逐轴滑动均值滤波：最长轴（planeOBB[4]）（弯折段横向进给方向 ）主导轴的半窗口（0=不滤波）。",
+      "tuning": "调大→收口质心路径更平滑；调小/0→更贴近原始切片质心（可能由于噪声存在而更杂乱）。"
+    },
+    {
+      "name": "largest_end_filter_hw_other",
+      "type": "int",
+      "default": 1,
+      "meaning": "同上，但作用于剩余轴（planeOBB[5] （弯折段纵向进给方向 ）主导轴恒为 0 不滤波）。",
+      "tuning": "调大→收口路径在纵向更平滑。"
+    },
+    {
+      "name": "min_wire_distance",
+      "type": "float",
+      "default": 100.0,
+      "unit": "mm",
+      "meaning": "高度修正：寻找最近线包簇的距离阈值。路径点与所有线包簇中心的最小距离超过该值时，认为该点没有对应线包簇，跳过该点的高度修正（此前会因空簇访问越界崩溃）。",
+      "tuning": "线包较小或路径点离簇中心较远时调大（让更多点参与修正）；干扰多、需要严格匹配时调小。"
+    },
+    {
+      "name": "savePCD",
+      "type": "bool",
+      "default": 0,
+      "meaning": "是否保存过程点云（out/ 下 01~19 号族，逐阶段中间结果）。",
+      "tuning": "调参/调试时设 1 观察各阶段效果，正式批量运行设 0 省磁盘与耗时。"
+    }
+  ]
+}
