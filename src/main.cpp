@@ -5,6 +5,8 @@
 #include <pcl/io/pcd_io.h>                          // PCD 文件输入输出
 #include <iostream>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 
 // 辅助函数：将点云转换为向量格式用于打印
 std::vector<std::vector<std::vector<double>>> cloudsToVector(const std::vector<pcl::PointCloud<pcl::PointXYZ>::Ptr>& clouds) {
@@ -78,10 +80,25 @@ void showPointClouds(const std::vector<pcl::PointCloud<pcl::PointXYZ>::Ptr>& clo
 
 int main(int argc, char* argv[]) {
     // 检查参数数量
-    if (argc < 2) {
-        std::cerr << "Usage: " << argv[0] << " <PLY_file_path>" << std::endl;
+    if (argc != 2 && argc != 4) {
+        std::cerr << "Usage: " << argv[0] << " <PLY_file_path> [wire_width_mm wire_length_mm]" << std::endl;
         return -1;
     }
+    WireDetection::Input input;
+    if (argc == 4) {
+        auto dimension = [](const char* value) {
+            char* end = nullptr;
+            const float parsed = std::strtof(value, &end);
+            return end != value && *end == 0 && std::isfinite(parsed) && parsed > 0 ? parsed : 0.f;
+        };
+        input.wire_width = dimension(argv[2]);
+        input.wire_length = dimension(argv[3]);
+        if (!input.wire_width || !input.wire_length) {
+            std::cerr << "Expected two positive, finite dimensions in mm." << std::endl;
+            return -1;
+        }
+    }
+    std::cout << "Input section (mm): " << input.wire_width << " x " << input.wire_length << std::endl;
 
     // 输入
     // 创建点云对象指针
@@ -94,7 +111,6 @@ int main(int argc, char* argv[]) {
     }
 
     // 创建输入参数
-    WireDetection::Input input;
     input.cloud = inputCloud;
     
     // 可以在这里设置自定义参数
@@ -108,19 +124,9 @@ int main(int argc, char* argv[]) {
     WireDetection::Code status = WireDetection::CalculatePath(input, output);
 
     if (status != WireDetection::Code::Success) {
-        switch (status) {
-            case WireDetection::Code::InvalidInput:
-                std::cout << "Error: Invalid input" << std::endl;
-                break;
-            case WireDetection::Code::ComputeError:
-                std::cout << "Error: Computation failed" << std::endl;
-                std::cout << output.errorString << std::endl;
-                break;
-            default:
-                std::cout << "Error: Unknown error" << std::endl;
-                break;
-        }
-        return -1;
+        std::cerr << "CalculatePath failed (error_code=" << output.error_code
+                  << "): " << output.errorString << std::endl;
+        return 1;
     }
 
     // // 控制台打印出路径
@@ -135,6 +141,8 @@ int main(int argc, char* argv[]) {
     // 输出处理时间
     std::cout << "Processing time: " << output.processing_time << " ms" << std::endl;
     std::cout << "Number of detected paths: " << output.path_count << std::endl;
+    std::cout << "L1 / C1 / L2: " << output.LCL_cloud[0]->size() << " / "
+              << output.LCL_cloud[1]->size() << " / " << output.LCL_cloud[2]->size() << std::endl;
 
     // 可视化n条路径
     std::vector<pcl::PointCloud<pcl::PointXYZ>::Ptr> show_cloud;

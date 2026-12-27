@@ -5,7 +5,9 @@
 #include <pcl/point_types.h>
 #include <pcl/point_cloud.h>
 // 标准库依赖
+#include <string>
 #include <vector>
+#include <Eigen/Core>
 
 // 命名空间隔离，避免命名冲突
 namespace WireDetection {
@@ -35,7 +37,7 @@ struct Input {
     // 端部方向向量（由中部指向端部折弯的大概方向，根据工件摆放方位修改），控制闭合段位置；
     // splitEndClouds 判定该向量指向的一端为大端，反方向一端为小端）
     // Eigen::Vector3f endWireDirection = Eigen::Vector3f(1, 0, 0);
-    Eigen::Vector3f endWireDirection = Eigen::Vector3f(0, -1, 0);
+    Eigen::Vector3f endWireDirection = Eigen::Vector3f(0, 1, 0);
 
     // 顺时针或者逆时针（路径在XY平面的投影的旋转方向，右手定则，+Z轴为顺时针，-Z轴为逆时针，顺时针为1，逆时针为0）
     bool is_clockwise =1;
@@ -108,8 +110,14 @@ struct Input {
     // 寻找最近线包簇的距离阈值（mm）；路径点距所有线包簇中心超过该值时跳过该点
     float min_wire_distance = 100.0f;
 
+    // 节点检查式超时阈值（ms）：非正数关闭超时检查
+    float timeout_ms = 20000.0f;
+
     // 是否保存过程点云
     bool savePCD = 1;  
+
+    // 长线包要求四个折点、有效的 39 点分配和完整收口。非此类工件可关闭。
+    bool check_long_path = true;
 };
 
 /**
@@ -128,7 +136,7 @@ struct Output {
     // 分成直线段 闭合段 直线段
     std::vector<pcl::PointCloud<pcl::PointXYZ>::Ptr> LCL_cloud;
 
-    // 修正后的折点（每条路径一个，XYZI，强度=折角，对应 12_zigzag_path_*_corrected.pcd）
+    // 修正后的折点（每条路径至多两个，XYZI，强度=折角，对应 12_zigzag_path_*_corrected.pcd）
     std::vector<pcl::PointCloud<pcl::PointXYZI>::Ptr> zigzag_points;
 
     // 点分配路径
@@ -136,8 +144,8 @@ struct Output {
 
     // 错误提示
     std::string errorString;
-    // 错误代码 0=无错误；1~11=已知失败阶段（1=平面分割 2=欧氏聚类 3=包围盒 4=端部分割 5/6/7=纵向/大端/小端切片
-    // 8=收口路径 9=找路径 10=路径分割 11=找折点）；100=输入无效；99=未设标记的异常
+    // 错误代码 0=无错误；1~13=已知失败阶段（1=平面分割 2=欧氏聚类 3=包围盒 4=端部分割 5/6/7=纵向/大端/小端切片
+    // 8=收口路径 9=找路径 10=分支不足 11=找折点 12=形状校验失败 13=LCL分段退化）；100=输入无效；99=未设标记的异常
     // 101~124=异常发生时的"进行中"阶段标记（101=平面分割 102=统计滤波 103=聚类 104=OBB 105=端部分割
     // 106/107/108=切片 109=收口 110=找路径 111=平面过滤 112=路径分割 113=聚类连接 114=排序/平滑/插值
     // 115=找折点 116=折点修正 117=高度修正 118=平滑插值 119=合并成环 120=折角修正 121=闭环插值
