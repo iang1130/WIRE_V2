@@ -1700,6 +1700,63 @@ static float quantile(std::vector<float> v, float q) {
     return v[j] + (k-j)*(v[std::min(j+1, v.size()-1)]-v[j]);
 }
 
+// 收口下方的独立压块也能切出连续的矩形截面。只有主簇本身已覆盖全长、
+// 在收口两侧均有扫描时才排除低位短簇，避免把断开的真斜臂当作夹具。
+static bool filterEndFixtures(const std::vector<Cloud::Ptr>& groups, Cloud& scan,
+                              Vec axis, const Vec& across, const Vec& end, float d) {
+    if (groups.size() < 2 || d <= 0 || end.squaredNorm() < 1e-8f ||
+        std::abs(axis.dot(end)) < 0.75f*end.norm()) return false;
+    if (axis.dot(end) < 0) axis = -axis;
+    Vec up = axis.cross(across);
+    if (std::abs(up.z()) < 0.7f) return false;
+    if (up.z() < 0) up = -up;
+    const auto& body = *std::max_element(groups.begin(), groups.end(),
+        [](const Cloud::Ptr& a, const Cloud::Ptr& b) { return a->size() < b->size(); });
+    auto extent = [&](const Cloud& points) {
+        float lo = std::numeric_limits<float>::max(), hi = -lo;
+        for (const auto& p : points) {
+            float s = axis.dot(p.getVector3fMap());
+            lo = std::min(lo,s); hi = std::max(hi,s);
+        }
+        return std::make_pair(lo,hi);
+    };
+    const auto all = extent(scan), main = extent(*body);
+    const float span = all.second-all.first, edge = all.second-0.15f*span;
+    if (span < 20*d || main.second-main.first < 0.9f*span) return false;
+    std::vector<float> x, z, tip;
+    for (const auto& p : *body) {
+        const Vec v = p.getVector3fMap();
+        if (axis.dot(v) < edge) continue;
+        x.push_back(across.dot(v));
+        z.push_back(up.dot(v));
+        if (axis.dot(v) > main.second-0.05f*span) tip.push_back(x.back());
+    }
+    if (tip.size() < 12 || x.size() < 40) return false;
+    const float center = quantile(tip,0.5f), height = quantile(z,0.5f);
+    if (quantile(x,0.1f) > center-d || quantile(x,0.9f) < center+d) return false;
+    pcl::KdTreeFLANN<Point> tree;
+    std::vector<int> ids(1);
+    std::vector<float> distances(1);
+    std::vector<Cloud::Ptr> drop;
+    for (const auto& g : groups) {
+        if (g == body || g->empty() || extent(*g).first < edge) continue;
+        z.clear();
+        for (const auto& p : *g) z.push_back(up.dot(p.getVector3fMap()));
+        if (height-quantile(z,0.5f) < 1.2f*d) continue;
+        if (!tree.getInputCloud()) tree.setInputCloud(body);
+        const bool separated = std::all_of(g->begin(),g->end(),[&](const Point& p) {
+            return tree.nearestKSearch(p,1,ids,distances) == 1 && distances[0] > d*d;
+        });
+        if (separated) drop.push_back(g);
+    }
+    if (drop.empty()) return false;
+    scan.clear();
+    for (const auto& g : groups)
+        if (std::find(drop.begin(), drop.end(), g) == drop.end()) scan += *g;
+    std::cout << "Section: excluded end fixtures=" << drop.size() << std::endl;
+    return true;
+}
+
 struct SectionScale {
     float span = 0, measured = 0;
     bool compact = false;
@@ -1722,7 +1779,10 @@ static SectionScale calibrateSection(Input& params, const Cloud& scan, const Vec
     if (result.span < 12*d || right-left < 4*d) return result;
     const float step = result.span / 50;
     // 统计时对同一尺寸范围使用一致的搜索包络，避免手量误差改变样本集合。
-    const float envelope = d >= 14 && d <= 33 ? 28.f : d;
+    const bool nearLarge = std::abs(params.wire_width-12.f) <= 1.f &&
+                           std::abs(params.wire_length-40.f) <= 2.f;
+    const float largeDiagonal = std::hypot(12.f,40.f);
+    const float envelope = nearLarge ? largeDiagonal : (d >= 14 && d <= 33 ? 28.f : d);
     std::vector<Eigen::Vector2f> bins[2][25];
     for (const auto& p : scan) {
         const Vec v = p.getVector3fMap();
@@ -1763,6 +1823,11 @@ static SectionScale calibrateSection(Input& params, const Cloud& scan, const Vec
         const float ratio = std::max(0.25f, std::min(0.60f, params.wire_width/d));
         params.wire_width = ratio * observed;
         params.wire_length = std::sqrt(observed*observed - params.wire_width*params.wire_width);
+    } else if (nearLarge && m >= 0.85f*largeDiagonal && m <= 1.12f*largeDiagonal) {
+        // 12×40 工件常在 28D 的长件检查边界。只有输入接近该规格且
+        // 两侧截面支持时，才统一校验、分支拟合和切片所使用的尺度。
+        params.wire_width = 12.f;
+        params.wire_length = 40.f;
     } else if (std::abs(params.wire_width-defaults.wire_width) <= 1.f &&
                std::abs(params.wire_length-defaults.wire_length) <= 2.f &&
                m >= 0.68f*std::hypot(defaults.wire_width,defaults.wire_length) && m < 1.3f*d) {
@@ -2412,6 +2477,106 @@ class ShapeGuard {
         return fitRail(centers, axis, mid, span, diagonal, rails[side]);
     }
 
+    // 聚类可能丢掉整条点间距较大的斜臂。只在单侧主干靠投票找回、
+    // 两个开口和对侧收口仍有截面时，回到统计滤波前的实测点重新切片。
+    Cloud sparseEvidence;
+    bool resliceSparseArms(Cloud (&paths)[2], int sparseSide) {
+        if (!input.cloud || input.cloud->empty()) return false;
+        const float D = diagonal, start = 0.22f*span;
+        const float step = std::max({2.f*input.cut_distance, 0.3f*D, 0.002f*span});
+        const int count = static_cast<int>(std::ceil((0.5f*span-start)/step));
+        const float half = 0.5f*(rails[0].center-rails[1].center).norm();
+        if (half < 5*D || count < 10) return false;
+        int close[2] = {}, open[2] = {}, cap = 0;
+        for (int side : {0,1}) {
+            const Vec inward = (rails[1-side].center-rails[side].center).normalized();
+            for (const auto& p : paths[side]) {
+                const float s = position(p);
+                if (inward.dot(p.getVector3fMap()-rails[side].at(s)) < 1.5f*D) continue;
+                if (s < -0.35f*span) ++open[side];
+                if (s >  0.35f*span) ++close[side];
+            }
+        }
+        if (open[0] < 4 || open[1] < 4 || close[1-sparseSide] < 4 || close[sparseSide] >= 4)
+            return false;
+        const Vec across = (rails[1].center-rails[0].center).normalized();
+        Vec up = across.cross(axis).normalized();
+        if (up.z() < 0) up = -up;
+        for (const auto& p : *scan) {
+            const float s = position(p);
+            if (s < 0.4f*span) continue;
+            const Vec v = p.getVector3fMap()-0.5f*(rails[0].at(s)+rails[1].at(s));
+            if (std::abs(across.dot(v)) < D && up.dot(v) > D) ++cap;
+        }
+        if (cap < 12) return false;
+
+        Cloud candidate[2], evidence;
+        for (int side : {0,1}) {
+            const Rail& rail = rails[side];
+            const Vec inward = side ? -across : across;
+            std::vector<Cloud> bins[2];
+            for (auto& b : bins) b.resize(count);
+            for (const auto& p : *input.cloud) {
+                if (!pcl::isFinite(p)) continue;
+                const float s = position(p), t = std::abs(s);
+                if (t < start || t >= 0.5f*span) continue;
+                const Vec v = p.getVector3fMap() - rail.at(s);
+                const float x = inward.dot(v), z = up.dot(v);
+                if (x < 0.3f*D || x > half-1.5f*D || z < 0.45f*D || z > 0.8f*D+1.75f*x)
+                    continue;
+                bins[s > 0][std::min(count-1, int((t-start)/step))].push_back(p);
+            }
+            for (int sign : {-1,1}) {
+                // 从端部向直线查找连续实测截面。中间断开或反向跳变时，
+                // 即使内侧有更多的夹具点，也不把它们接到斜臂上。
+                Cloud arm;
+                float outer = 0, last = 0, radius = 0;
+                for (int i = count-1; i >= 0; --i) {
+                    const Cloud& slice = bins[sign > 0][i];
+                    if (slice.size() < 4) continue;
+                    Vec lo, hi;
+                    for (int j = 0; j < 3; ++j) {
+                        std::vector<float> coords;
+                        for (const auto& p : slice) coords.push_back(p.data[j]);
+                        lo[j] = quantile(coords, 0.1f);
+                        hi[j] = quantile(coords, 0.9f);
+                    }
+                    if ((hi-lo).norm() > 1.75f*D) continue;
+                    const Vec center = 0.5f*(lo+hi);
+                    const float t = sign*(axis.dot(center)-mid);
+                    const float r = (center-rail.at(sign*t)).norm();
+                    if (arm.empty()) {
+                        if (inward.dot(center-rail.at(sign*t)) < half-3*D) return false;
+                        outer = t;
+                    } else if (last-t > 1.1f*D || r-radius > 0.55f*D ||
+                               (center-arm.back().getVector3fMap()).norm() > D+3*(last-t)) {
+                        break;
+                    }
+                    arm.push_back(xyz(center));
+                    for (const auto& p : slice)
+                        if ((p.getVector3fMap()-center).norm() < D) evidence.push_back(p);
+                    last = t;
+                    radius = r;
+                }
+                if (arm.size() < 10 || outer-last < 4*D || radius > 1.5f*D) return false;
+                candidate[side] += arm;
+                for (const auto& p : paths[side]) {
+                    const float t = sign*position(p);
+                    if ((t >= 0 && t < last-step/2 && (p.getVector3fMap()-rail.at(sign*t)).norm() < 0.4f*D) ||
+                        (sign < 0 && t > outer+step/2)) candidate[side].push_back(p);
+                }
+            }
+        }
+        // 只把原始扫描回波加入支持树，截面中心和后续插值都不能充当证据。
+        Cloud::Ptr augmented(new Cloud(*scan));
+        *augmented += evidence;
+        scan = augmented;
+        indexed = false;
+        sparseEvidence.swap(evidence);
+        for (int side : {0,1}) paths[side].swap(candidate[side]);
+        return true;
+    }
+
     // 对重算得到的外臂，按截面偏离主直线的距离与轴向位置估计起弯点。
     // 用跨多个切片的点对估计斜率，然后用中位截距抵抗反光和夹具假截面。
     bool estimateBend(const Cloud& path, int side, int sign, pcl::PointXYZI& bend) {
@@ -2627,18 +2792,20 @@ public:
     int tips = 0, rejected = 0;
     size_t corners() const { return anchors.size(); }
     bool hasRails() const { return fitted; }
+    const Cloud& sparsePoints() const { return sparseEvidence; }
     const pcl::PointCloud<pcl::PointXYZI>& bends(int side) const { return recoveredBends[side]; }
 
     // 与 splitEndClouds 的小端 5% 保留区一致。密集截面有时一直延伸至
     // 引出线，只把越过边界的尾段截回，两侧均不向外延长。
     void trimTips(Cloud& path, const Cloud::ConstPtr& previous = {},
-                  const std::vector<Cloud::Ptr>& branches = {}) const {
+                  const std::vector<Cloud::Ptr>& branches = {}) {
         if (path.size() < 4) return;
         auto clip = [&]() {
             if (path.size() < 4) return;
             float limit = -0.45f*span;
             // 如果一支已明显较短，限制合并后的第二轮均值滤波继续吃掉它的
             // 末端。只向本支合并前已观测的端点回退，保留一个步距的平滑量。
+            bool restored = false;
             if (dense && branches.size() == 2 &&
                 (position(path.front())-position(path.back()) > diagonal ||
                  (fitted && recessedTip(path.front().getVector3fMap(), path.back().getVector3fMap(),
@@ -2652,14 +2819,21 @@ public:
                     const Vec delta = start-p.getVector3fMap();
                     if (delta.norm() > input.insert_dis && delta.norm() < 3*input.insert_dis &&
                         delta.normalized().dot(dir) > 0.95f) {
-                        path.front() = xyz(p.getVector3fMap()+input.insert_dis*delta.normalized());
+                        // 两次均值滤波可能把短支再吃掉两步。仅在两端已严重
+                        // 失衡且回退段有实测支撑时，保留原分支的完整端点。
+                        if (position(path.front())-position(path.back()) > 2*diagonal &&
+                            position(p) >= limit && position(p)-position(path.back()) < 2*diagonal &&
+                            support(p.getVector3fMap(),start,start).worst < 0.5f*diagonal) {
+                            path.front() = p;
+                            restored = true;
+                        } else path.front() = xyz(p.getVector3fMap()+input.insert_dis*delta.normalized());
                         break;
                     }
                 }
             }
             // 两次提取的同向端部都落在同一斜臂上时，限制因末片点数
             // 刚好过阈值而多走的距离。初次结果若已丢掉整支，则不参与。
-            if (previous && previous->size() >= 4) {
+            if (!restored && previous && previous->size() >= 4) {
                 const Vec start = path.front().getVector3fMap();
                 const Vec dir = (path[3].getVector3fMap()-start).normalized();
                 for (int k : {0, 1}) {
@@ -2709,7 +2883,8 @@ public:
         return true;
     }
 
-    bool apply(std::vector<Cloud::Ptr>& paths, const std::vector<Cloud::Ptr>& sections) {
+    bool apply(std::vector<Cloud::Ptr>& paths, const std::vector<Cloud::Ptr>& sections,
+               const Cloud* candidates = nullptr) {
         float lo = std::numeric_limits<float>::max(), hi = -lo;
         for (const auto& p : *scan) {
             const float s = axis.dot(p.getVector3fMap());
@@ -2725,14 +2900,31 @@ public:
         };
         if (span < 10*diagonal) return true;
         bool found[2] = {fit(0), fit(1)};
+        int sparseSide = -1;
         if (dense && found[0] != found[1]) {
             const int side = found[0] ? 1 : 0;
             found[side] = fitSparseSide(*paths[side], side);
+            if (found[side]) sparseSide = side;
         }
         if (!found[0] || !found[1] ||
             (rails[0].slope - rails[1].slope).norm() > 0.1f ||
             (rails[0].center - rails[1].center).norm() < 3 * diagonal) return true;
         fitted = true;
+
+        // 压块会拖偏原始包围盒。用实际双直线间的中面重分端部截面，
+        // 从原候选集取回被旧分割面排除的点，仍保留中间的隔离带。
+        if (candidates && dense) {
+            Cloud split[2];
+            for (const auto& p : *candidates) {
+                const float t = position(p);
+                const Vec a = rails[0].at(t), b = rails[1].at(t);
+                const float side = (p.getVector3fMap()-0.5f*(a+b)).dot((a-b).normalized());
+                if (std::abs(side) >= input.plane_seg_distance_threshold)
+                    split[side < 0].push_back(p);
+            }
+            if (split[0].size() < 4 || split[1].size() < 4) return false;
+            for (int i : {0,1}) paths[i]->swap(split[i]);
+        }
 
         // 仅在实测内点夹住的直线区排除偏离轨道的截面，保留两端的真实斜臂。
         Cloud ordered[2];
@@ -2770,10 +2962,19 @@ public:
             std::sort(ordered[side].begin(), ordered[side].end(),
                       [&](const Point& a, const Point& b) { return position(a) < position(b); });
         }
+        const bool restored = sparseSide >= 0 && resliceSparseArms(ordered, sparseSide);
+        if (restored) {
+            for (int side : {0,1}) {
+                std::sort(ordered[side].begin(), ordered[side].end(),
+                          [&](const Point& a, const Point& b) { return position(a) < position(b); });
+                *paths[side] = ordered[side];
+            }
+        }
         for (int side = 0; side < 2; ++side) {
             const Cloud& path = ordered[side];
             Cloud extra;
             const bool rebuilt = dense && rebuild(*paths[side], side);
+            if (restored && !rebuilt) return false;
             for (size_t i = 1; !rebuilt && i < path.size(); ++i) {
                 const bool forward = position(path[i - 1]) + position(path[i]) > 0;
                 if (!bridge(path[forward ? i - 1 : i], path[forward ? i : i - 1], side, extra))
@@ -5015,10 +5216,6 @@ static Code calculatePass(Input input, Output& output, bool dense, bool& longPar
             *wire_cloud_clu += *planeCloudClu[i];
         }
 
-        // 保存中间结果
-        if(input.savePCD && !wire_cloud_clu->empty())
-            pcl::io::savePCDFile("out/02_out_all.pcd", *wire_cloud_clu);
-
         if (check_timeout("聚类合并")) return Code::ComputeError;
         
         // 计算包围盒
@@ -5073,6 +5270,10 @@ static Code calculatePass(Input input, Output& output, bool dense, bool& longPar
                 }
             }
         }
+        const bool fixtures = !openScan && geometry::filterEndFixtures(planeCloudClu, *wire_cloud_clu,
+            rawAxis, across, endHint, std::hypot(input.wire_width, input.wire_length));
+        if (input.savePCD && !wire_cloud_clu->empty())
+            pcl::io::savePCDFile("out/02_out_all.pcd", *wire_cloud_clu);
         const auto section = geometry::calibrateSection(input, *wire_cloud_clu, rawAxis, across, openScan);
         const float diagonal = std::hypot(input.wire_length, input.wire_width);
         std::cout << "Section: measured=" << section.measured << " effective=" << input.wire_width
@@ -5240,8 +5441,14 @@ static Code calculatePass(Input input, Output& output, bool dense, bool& longPar
             if (input.savePCD) pcl::io::savePCDFile("out/11_reslice_scan.pcd", *wire_cloud);
         }
         geometry::ShapeGuard shape(input, resliced ? wire_cloud : wire_cloud_clu, axis, dense);
-        if (!shape.apply(path_0_1, ori_wire) || (resliced && !shape.hasRails())) {
+        if (!shape.apply(path_0_1, ori_wire, fixtures && !resliced ? path_cloud_clu.get() : nullptr) ||
+            (resliced && !shape.hasRails())) {
             return failWithError(input, output, "转角缺口缺少扫描支持，无法确定折弯位置，请检查遮挡或补扫。", 12);
+        }
+        if (!shape.sparsePoints().empty()) {
+            *wire_cloud += shape.sparsePoints();
+            std::cout << "Shape check: sparse arm returns=" << shape.sparsePoints().size() << std::endl;
+            if (input.savePCD) pcl::io::savePCDFile("out/11_reslice_scan.pcd", *wire_cloud);
         }
         if (longPart && !shape.continuousTips(path_0_1))
             return failWithError(input, output, "开口端相邻切片跳变，可能混入另一分支或夹具。", 12);
