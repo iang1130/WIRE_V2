@@ -2341,6 +2341,477 @@ static float centerShoulders(Cloud& path, const Cloud::ConstPtr& scan, const Vec
     return peak;
 }
 
+// 宽而平的收口可能是过滤后跨两臂的弦。只在过滤点云有明显连续缺口、
+// 且原始扫描仍能确认外缘和两侧弯臂时恢复。负值表示缺口无法可靠闭合。
+static float recoverSparseCap(Cloud& path, const Cloud& scan, const Cloud& raw,
+                              const Vec& axis, float D, float step) {
+    const int n = int(path.size());
+    if (n < 15 || scan.empty() || !(D > 0 && step > 0)) return 0;
+    auto at = [&](int i) -> Vec { return path[i].getVector3fMap(); };
+    int tip = 0;
+    for (int i = 1; i < n; ++i) if (axis.dot(at(i)-at(tip)) > 0) tip = i;
+    if (tip < 4 || tip+4 >= n) return 0;
+    const Vec origin = at(tip);
+    Vec tangent = at(tip+1)-at(tip-1);
+    tangent -= axis*tangent.dot(axis);
+    if (tangent.norm() < step) return 0;
+    tangent.normalize();
+    const Vec normal = axis.cross(tangent);
+    int l = tip, r = tip;
+    while (l > 0 && axis.dot(at(l-1)-origin) > -0.18f*D) --l;
+    while (r+1 < n && axis.dot(at(r+1)-origin) > -0.18f*D) ++r;
+    if (tangent.dot(at(r)-at(l)) < 1.32f*D) return 0;
+
+    // 横向每 D/4 一片，只有沿弦连续约一个截面没有有效扫描时才查原始回波。
+    constexpr int m = 5;
+    int hits[2*m+1] = {};
+    auto bin = [&](const Vec& v) { return m+int(std::round(4*tangent.dot(v))); };
+    for (const auto& p : scan) {
+        const Vec v = (p.getVector3fMap()-origin)/D;
+        if (std::abs(normal.dot(v)) >= 0.66f || std::abs(tangent.dot(v)) >= 1.375f) continue;
+        if (axis.dot(v) > -0.6f && axis.dot(v) < 0.7f) ++hits[bin(v)];
+    }
+    int gap = 0, run = 0;
+    float center = 0;
+    for (int j = 0; j <= 2*m; ++j) {
+        run = hits[j] < 8 ? run+1 : 0;
+        if (run > gap) { gap = run; center = (j-m-0.5f*(run-1))*0.25f; }
+    }
+    // 平顶两端之外自然没有点，不能把这部分空白当作弦内的缺口。
+    if (gap < 4 || center < tangent.dot(at(l)-origin)/D ||
+        center > tangent.dot(at(r)-origin)/D) return 0;
+    std::vector<float> outer[2*m+1], peaks;
+    int nearHits[2*m+1] = {};
+    Cloud local;
+    for (const auto& p : raw) {
+        if (!pcl::isFinite(p)) continue;
+        const Vec v = (p.getVector3fMap()-origin)/D;
+        const float x = axis.dot(v), y = tangent.dot(v);
+        if (std::abs(y) >= 2.125f || std::abs(normal.dot(v)) >= 0.66f ||
+            x < -1 || x >= 2.28f) continue;
+        local.push_back(p);
+        if (std::abs(y) < 1.375f) {
+            const int index = bin(v);
+            if (x > 1.5f) outer[index].push_back(x);
+            if (x > -0.6f && x < 0.7f) ++nearHits[index];
+        }
+    }
+    int support = 0;
+    run = 0;
+    for (int j = 0; j <= 2*m; ++j) {
+        if (std::abs((j-m)*0.25f-center) >= 0.8f || outer[j].size() < 12) {
+            run = 0;
+            continue;
+        }
+        peaks.push_back(quantile(outer[j],0.5f));
+        support = std::max(support,++run);
+    }
+    if (support < 3 || gap > 10) {
+        // 外缘不足时不推长。原始轮廓两侧仍清晰、仅有短缺口时沿用
+        // 原路径及后续形状检查，不能因滤波后断片直接拒绝。
+        int blank = 0, longest = 0, left = 0, right = 0;
+        for (int j = 0; j <= 2*m; ++j) {
+            blank = nearHits[j] < 8 ? blank+1 : 0;
+            longest = std::max(longest,blank);
+            if (nearHits[j] >= 8) {
+                if ((j-m)*0.25f < center) ++left;
+                else ++right;
+            }
+        }
+        return longest <= 5 && std::min(left,right) >= 2 ? 0.f : -1.f;
+    }
+    // 避开远端反光，用外缘的中位位置留出截面与弯曲半径余量。
+    const float lift = std::min(1.15f,quantile(peaks,0.5f)-0.72f);
+    const int radius = int(std::floor(4*D/step));
+    l = tip-radius; r = tip+radius;
+    if (radius < 4 || l <= 0 || r+1 >= n) return -1;
+    Cloud curve = path;
+    std::vector<float> arc(n);
+    for (int i = l; i <= r; ++i) {
+        const float y = std::abs(tangent.dot(at(i)-origin)/D-center);
+        if (i > l && i < r && y < 2)
+            curve[i].getVector3fMap() += axis*(D*lift*0.5f*(1+std::cos(0.5f*float(M_PI)*y)));
+        if (i > l) arc[i] = arc[i-1]+(curve[i].getVector3fMap()-curve[i-1].getVector3fMap()).norm();
+    }
+    // 等弧长重采样仅限收口附近，保持点数、首尾和工艺段索引。每个向外
+    // 推出的截面都必须邻近真实原始回波，不能用插值结果自证。
+    Cloud result = path;
+    float advance = 0;
+    for (int i = l+1, j = l+1; i < r; ++i) {
+        const float s = arc[r]*(i-l)/(r-l);
+        while (j < r && arc[j] < s) ++j;
+        if (!(arc[j] > arc[j-1])) return -1;
+        const Vec p = curve[j-1].getVector3fMap() + ((s-arc[j-1])/(arc[j]-arc[j-1]))*
+                      (curve[j].getVector3fMap()-curve[j-1].getVector3fMap());
+        const float h = axis.dot(p-origin);
+        if (h > 0.05f*D) {
+            int count = 0;
+            for (const auto& q : local)
+                if ((q.getVector3fMap()-p).squaredNorm() < 0.49f*D*D && ++count >= 3) break;
+            if (count < 3) return -1;
+        }
+        result[i] = xyz(p);
+        advance = std::max(advance,h);
+    }
+    for (int i = l+1; i <= r; ++i) {
+        const float ds = (result[i].getVector3fMap()-result[i-1].getVector3fMap()).norm();
+        if (!(ds >= 0.5f*step && ds <= 1.25f*step)) return -1;
+    }
+    if (advance < 0.55f*D) return -1;
+    path.swap(result);
+    return advance;
+}
+
+
+// 在路径法平面上配准可见矩形边。坐标以截面对角线为单位，避免参数随规格变化。
+// 只计算观测能约束的自由度，截断的侧面下沿不参与定位。
+struct ProfileFit {
+    Vec side = Vec::Zero(), top = Vec::Zero();
+    float edge = 0, roof = 0, width = 0, height = 0;
+    bool paired = false, single = false;
+};
+
+static ProfileFit fitProfile(const std::vector<Eigen::Vector2f>& points, const Vec& u,
+                             const Vec& v, float w, float h) {
+    ProfileFit fit;
+    const int n = int(points.size());
+    if (n < 12) return fit;
+    std::vector<float> x(n), y(n), xs(n), ys(n);
+    const int trim = n/40;
+    float best = 0.028f;
+    // 遍历截面绕路径切向的扭角。对每个方向估计两个外支撑面，
+    // 最小化到可见边的截断残差，要求顶面和侧面各有独立支撑。
+    for (int deg = -76; deg <= 76; deg += 2) {
+        const float a = deg*float(M_PI)/180, c = std::cos(a), s = std::sin(a);
+        for (int j = 0; j < n; ++j) {
+            x[j] = c*points[j].x()+s*points[j].y();
+            y[j] = c*points[j].y()-s*points[j].x();
+        }
+        xs = x; ys = y;
+        std::sort(xs.begin(),xs.end());
+        std::sort(ys.begin(),ys.end());
+        const float lo = xs[trim], hi = xs[n-1-trim], roof = ys[n-1-trim];
+        const float width = hi-lo, height = roof-ys[trim];
+        if (width < 0.64f*w || width > 1.74f*w || height < 0.36f*h || height > 1.13f*h)
+            continue;
+        std::vector<float> left, right, top;
+        float topLo = hi, topHi = lo, leftSpan = 0, rightSpan = 0, loss = 0;
+        int far = 0;
+        for (int j = 0; j < n; ++j) {
+            const float dl = std::abs(x[j]-lo), dr = std::abs(x[j]-hi), dt = std::abs(y[j]-roof);
+            const float d = std::min(dt,std::min(dl,dr));
+            loss += std::min(0.075f,d);
+            if (d > 0.055f) ++far;
+            if (d > 0.04f) continue;
+            if (d == dt) {
+                top.push_back(y[j]);
+                topLo = std::min(topLo,x[j]);
+                topHi = std::max(topHi,x[j]);
+            } else if (dl < dr) {
+                left.push_back(x[j]);
+                leftSpan = std::max(leftSpan,roof-y[j]);
+            } else {
+                right.push_back(x[j]);
+                rightSpan = std::max(rightSpan,roof-y[j]);
+            }
+        }
+        const bool lower = leftSpan > rightSpan;
+        const float sign = lower ? -1.f : 1.f;
+        const auto& main = lower ? left : right;
+        if (far*9 > n || main.size() < 6 || top.size() < 5 || topHi-topLo < 0.45f*w ||
+            std::max(leftSpan,rightSpan) < 0.34f*h) continue;
+        const bool paired = std::min(left.size(),right.size()) >= 4 &&
+                            std::min(leftSpan,rightSpan) > 0.14f*h;
+        if (!paired && sign*s < -0.22f) continue;
+        loss = loss/n + 0.012f*std::abs(width/w-1);
+        if (loss >= best) continue;
+        best = loss;
+        fit.side = sign*(c*u+s*v);
+        fit.top = c*v-s*u;
+        fit.edge = sign*quantile(main,0.5f);
+        fit.roof = quantile(top,0.5f);
+        fit.width = paired ? quantile(right,0.5f)-quantile(left,0.5f) : width;
+        fit.height = height;
+        fit.paired = paired;
+    }
+    if (fit.height > 0) return fit;
+
+    // 单面退化。只沿面法向定位，不把残留扫描的重心当作线包中心。
+    Eigen::Vector2f mean = Eigen::Vector2f::Zero();
+    for (const auto& p : points) mean += p;
+    mean /= float(n);
+    float xx = 0, xy = 0, yy = 0;
+    for (const auto& p : points) {
+        const auto d = p-mean;
+        xx += d.x()*d.x(); xy += d.x()*d.y(); yy += d.y()*d.y();
+    }
+    const float a = 0.5f*std::atan2(2*xy,xx-yy), c = std::cos(a), s = std::sin(a);
+    for (int j = 0; j < n; ++j) {
+        x[j] = c*points[j].x()+s*points[j].y();
+        y[j] = c*points[j].y()-s*points[j].x();
+    }
+    const float span = quantile(x,0.98f)-quantile(x,0.02f);
+    const float level = quantile(y,0.5f);
+    if (c < 0.48f || quantile(y,0.97f)-quantile(y,0.03f) > 0.28f*w) return fit;
+    if (span > 0.66f*h && span < 1.12f*h && std::abs(level) < 0.85f*w) {
+        fit.side = c*v-s*u;
+        fit.edge = level;
+    } else if (c > 0.93f && span >= 0.78f*w && span < std::min(1.52f*w,0.56f*h)
+               && level > 0.14f*h && level < 0.72f*h && std::abs(mean.x()) < 0.4f*w) {
+        fit.top = c*v-s*u;
+        fit.roof = level;
+    } else return fit;
+    fit.single = true;
+    return fit;
+}
+
+// 复核上升较陡、提前结束或突然转平的自由端。对侧只限定搜索范围，
+// 替换位置必须由本支原始点云连续截面给出，未通过则保留原路径。
+static float registerSteepTip(Cloud& path, const Cloud& raw, const Vec& axis, float D, float step) {
+    const int n = int(path.size());
+    if (n < 36 || !(D > 0 && step > 0) || raw.empty()) return 0;
+    for (bool front : {false,true}) {
+        auto at = [&](int i) -> Vec { return path[front ? i : n-1-i].getVector3fMap(); };
+        const Vec other = at(n-1);
+        auto s = [&](int i) { return axis.dot(at(i)-other); };
+        const float gap = s(0), anchor = 1.75f*D;
+        int k = 1;
+        while (k < n/3 && s(k) < 2.45f*D && s(k) > s(k-1)+0.5f) ++k;
+        if (gap > anchor || k >= n/3 || s(k) < 2.45f*D) continue;
+        auto point = [&](float x) -> Vec {
+            int i = 1;
+            while (i < k && s(i) < x) ++i;
+            return at(i-1)+(at(i)-at(i-1))*((x-s(i-1))/(s(i)-s(i-1)));
+        };
+        const Vec c = point(anchor), t = (c-point(2.45f*D)).normalized();
+        const float fwd = -axis.dot(t);
+        if (!(t.z() > 0.46f && fwd > 0.52f && fwd < 0.85f)) continue;
+        const bool early = gap > 0.75f*D;
+        if (!early && !(gap < 0.25f*D && (at(0)-at(3)).normalized().z()+0.27f < t.z())) continue;
+        const Vec u = t.cross(Vec::UnitZ()).normalized(), v = u.cross(t);
+        const float reach = std::min({2.12f*D,1.52f*D/fwd,1.58f*D+(anchor-gap)/fwd});
+        std::vector<Vec> local;
+        for (const auto& p : raw) {
+            const Vec r = p.getVector3fMap()-c;
+            if (r.squaredNorm() > 9*D*D) continue;
+            const Vec q(t.dot(r),u.dot(r),v.dot(r));
+            if (std::abs(q.y()) < 0.46f*D && std::abs(q.z()) < 0.65f*D) local.push_back(q);
+        }
+        // 十个间隔，逐截面核对顶边宽度和高度连续性。最后五片均须有
+        // 独立侧壁高度、横向四个分区的顶面支持，拒绝孤立亮点及水平托板。
+        Vec delta[11], curve[11];
+        int count = 0, strong = 0;
+        float offset = 0;
+        for (int j = 0; j <= 10; ++j) {
+            const float x = reach*j/10;
+            std::vector<float> high, z, rim;
+            for (const Vec& q : local) if (std::abs(q.x()-x) < 0.15f*D) {
+                z.push_back(q.z());
+                if (q.z() > 0.14f*D) high.push_back(q.z());
+            }
+            if (z.size() < 65 || high.size() < 10) break;
+            const float roof = quantile(high,0.93f);
+            for (const Vec& q : local)
+                if (std::abs(q.x()-x) < 0.15f*D && q.z() > roof-0.11f*D) rim.push_back(q.y());
+            if (rim.size() < 8) break;
+            const float a = quantile(rim,0.08f), b = quantile(rim,0.92f);
+            if (roof < 0.20f*D || roof > 0.60f*D || b-a < 0.20f*D || b-a > 0.58f*D) break;
+            if (!j) offset = 0.5f*(a+b);
+            const float dx = 0.5f*(a+b) - offset*(1-j*0.1f);
+            delta[j] = dx*u + (roof-0.46f*D)*v;
+            if (j && (std::abs(v.dot(delta[j]-delta[j-1])) > 0.105f*D ||
+                      std::abs(u.dot(delta[j]-delta[j-1])) > 0.16f*D)) break;
+            int bins[4] = {};
+            for (float y : rim) if (y >= a && y < b) ++bins[std::min(3,int(4*(y-a)/(b-a)))];
+            const bool clear = rim.size() >= 35 && roof-quantile(z,0.08f) > 0.30f*D &&
+                               *std::min_element(bins,bins+4) >= 3;
+            strong = clear ? strong+1 : 0;
+            ++count;
+        }
+        if (count < 9 || strong < 5) continue;
+        curve[0] = c;
+        for (int j = 1; j < count; ++j) {
+            const Vec d = j+1 < count ? Vec((delta[j-1]+delta[j]+delta[j+1])/3) :
+                                       Vec((delta[j-1]+delta[j])/2);
+            curve[j] = c+t*(reach*j/10)+d*std::min(1.f,0.25f*j);
+        }
+        const Vec diff = curve[count-1]-at(0);
+        if (diff.norm() > 1.85f*D || (early && diff.dot(t) < step)) continue;
+        if (!early) {
+            int low = 0;
+            for (int j = count-3; j < count; ++j) {
+                const float x = axis.dot(curve[j]-other);
+                if (x >= gap && x < anchor && curve[j].z()-point(x).z() > 0.18f*D) ++low;
+            }
+            if (low < 2) continue;
+        }
+        // 从内侧保留点开始，沿实测折线等弧长重采样，仅替换此端。
+        int first = 1;
+        while (first < k && s(first) < anchor) ++first;
+        float arc[11] = {(c-at(first)).norm()};
+        for (int j = 1; j < count; ++j) arc[j] = arc[j-1]+(curve[j]-curve[j-1]).norm();
+        const int total = int(std::round(arc[count-1]/step));
+        if (total < 3 || total > n/3) continue;
+        Cloud extra;
+        Vec last = at(first), prev = (last-at(first+1)).normalized();
+        for (int j = 1, i = 1; j <= total; ++j) {
+            const float x = arc[count-1]*j/total;
+            while (i+1 < count && arc[i] < x) ++i;
+            Vec q;
+            if (x < arc[0]) q = at(first)+(c-at(first))*(x/arc[0]);
+            else q = curve[i-1]+(curve[i]-curve[i-1])*((x-arc[i-1])/(arc[i]-arc[i-1]));
+            const Vec move = q-last;
+            if (!(move.norm() >= 0.75f*step && move.norm() <= 1.25f*step &&
+                  move.dot(prev) > 0.88f*move.norm() && move.dot(axis) < 0)) break;
+            extra.push_back(xyz(q));
+            last = q; prev = move.normalized();
+        }
+        if (int(extra.size()) != total) continue;
+        if (front) std::reverse(path.begin(),path.end());
+        path.resize(n-first);
+        path += extra;
+        if (front) std::reverse(path.begin(),path.end());
+        return diff.norm();
+    }
+    return 0;
+}
+
+static float registerProfiles(Cloud& path, const Cloud::ConstPtr& scan, const Vec& axis,
+                              float width, float height, float step) {
+    const int n = int(path.size());
+    const float D = std::hypot(width,height), w = width/D, h = height/D;
+    if (!scan || scan->empty() || n < 15 || !(step > 0 && h > 1.8f*w && w > 0.18f)) return 0;
+    auto at = [&](int i) -> Vec { return path[i].getVector3fMap(); };
+    int tip = 0;
+    std::vector<float> arc(n);
+    for (int i = 1; i < n; ++i) {
+        if (axis.dot(at(i)-at(tip)) > 0) tip = i;
+        arc[i] = arc[i-1]+(at(i)-at(i-1)).norm();
+    }
+    pcl::KdTreeFLANN<Point> tree;
+    tree.setInputCloud(scan);
+    std::vector<int> ids;
+    std::vector<float> dist, widths, heights;
+    std::vector<ProfileFit> fits(n);
+    for (int i = 2; i+2 < n; ++i) {
+        if (std::abs(arc[i]-arc[tip]) < 1.45f*D) continue;
+        const Vec a = at(i)-at(i-1), b = at(i+1)-at(i);
+        if (!(a.dot(b) > 0.91f*a.norm()*b.norm())) continue;
+        const Vec t = (a+b).normalized();
+        if (std::abs(t.z()) > 0.62f) continue;
+        const Vec u = t.cross(Vec::UnitZ()).normalized(), v = u.cross(t);
+        tree.radiusSearch(path[i],0.84f*D,ids,dist);
+        // 投影后网格等权，避免密集反光和重复扫描线主导配准。
+        std::unordered_map<int,std::pair<Eigen::Vector2f,int>> cells;
+        for (int id : ids) {
+            const Vec p = ((*scan)[id].getVector3fMap()-at(i))/D;
+            if (std::abs(t.dot(p)) > 0.17f) continue;
+            const Eigen::Vector2f q(u.dot(p),v.dot(p));
+            const int key = int(std::floor(q.x()*40))*100+int(std::floor(q.y()*40));
+            auto& cell = cells[key];
+            if (!cell.second++) cell.first = q;
+            else cell.first += q;
+        }
+        if (cells.size() < 12 || cells.size() > 180) continue;
+        std::vector<Eigen::Vector2f> points;
+        for (const auto& item : cells) points.push_back(item.second.first/float(item.second.second));
+        auto& f = fits[i];
+        f = fitProfile(points,u,v,w,h);
+        if (f.height > 0.76f*h && f.height < 1.09f*h && f.width > 0.8f*w && f.width < 1.65f*w) {
+            widths.push_back(f.width);
+            heights.push_back(f.height);
+        }
+    }
+    // 以多个清晰截面估计包带后的外形，限制与手测规格的偏差。
+    const float W = widths.size() < 6 ? w :
+        std::max(0.9f*w,std::min(1.55f*w,quantile(widths,0.55f)));
+    const float H = heights.size() < 6 ? h :
+        std::max(0.86f*h,std::min(1.02f*h,quantile(heights,0.53f)));
+    std::vector<Vec> delta(n,Vec::Zero()), shift(n,Vec::Zero());
+    std::vector<bool> valid(n), aboveFace(n);
+    for (int i = 2; i+2 < n; ++i) {
+        const auto& f = fits[i];
+        if (!f.single && (f.height <= 0 || f.width < 0.67f*W || f.width > 1.32f*W)) continue;
+        const float dx = f.edge-0.5f*(f.paired ? f.width : W);
+        const float dy = f.roof-0.5f*H;
+        const Vec d = dx*f.side+dy*f.top;
+        // 下部缺扫时，初值可能已经高于整片可见斜面。只在直线上的长面
+        // 允许更远的匹配，要求额外的邻片支持，实际移动仍受同一限幅约束。
+        if (d.norm() > 0.34f || std::abs(d.z()) > 0.31f) {
+            if (!f.single || f.side.z() < 0.55f || f.side.z() > 0.96f || f.edge >= 0 ||
+                d.norm() > 0.53f || std::abs((at(i+1)-at(i-1)).normalized().dot(axis)) < 0.98f)
+                continue;
+            aboveFace[i] = true;
+        }
+        delta[i] = d;
+        valid[i] = true;
+    }
+    // 只平滑修正量。至少三个连续截面方向一致，孤立候选和无扫描位置不移动。
+    for (int i = 2; i+2 < n; ++i) {
+        if (!valid[i] || delta[i].norm() < 0.022f) continue;
+        int count = 1;
+        Vec sum = delta[i];
+        float weight = 1;
+        const int required = aboveFace[i] ? 5 : 3;
+        // 即使位于连续测区边缘，也允许从有支撑的一侧凑齐所需截面。
+        const float reach = std::max(1.35f,(required-0.9f)*step/D);
+        for (int dir : {-1,1}) {
+            for (int j = i+dir; j >= 0 && j < n && valid[j]; j += dir) {
+                const float ds = std::abs(arc[j]-arc[i])/D;
+                if (ds > reach || (delta[i]-delta[j]).norm() > 0.11f ||
+                    delta[i].dot(delta[j]) <= 0) break;
+                const float a = 1/(1+ds*ds);
+                sum += a*delta[j]; weight += a; ++count;
+            }
+        }
+        if (count < required) continue;
+        Vec d = sum/weight;
+        const Vec t = (at(i+1)-at(i-1)).normalized();
+        d -= t*t.dot(d);
+        if (fits[i].single) {
+            const Vec normal = fits[i].side+fits[i].top;
+            d = normal*normal.dot(d);
+        }
+        // 直段轻微偏差可能来自包带厚度估计，缩小增益以免过调。
+        const bool rail = std::abs(t.dot(axis)) > 0.983f;
+        const float norm = d.norm();
+        if (norm < 0.028f) continue;
+        const float gain = rail ? std::max(0.4f,std::min(0.85f,10*norm-0.12f)) : 0.85f;
+        shift[i] = D*std::min(gain,0.21f/norm)*d;
+    }
+    // 分别限制相邻位移的方向差和幅值差，避免等幅反向偏差造成尖折。
+    // 两项的平方和给出向量差上界，不改变单面配准的法向。
+    for (int i = 1; i < n; ++i) {
+        Vec& a = shift[i-1];
+        Vec& b = shift[i];
+        if (a.isZero() || b.isZero()) continue;
+        const float angular = (a.normalized()-b.normalized()).norm();
+        if (angular > 0) {
+            const float bound = 0.09f*step/angular;
+            if (a.norm() > bound) a *= bound/a.norm();
+            if (b.norm() > bound) b *= bound/b.norm();
+        }
+    }
+    for (int dir : {1,-1}) {
+        for (int i = dir > 0 ? 1 : n-2; i > 0 && i+1 < n; i += dir) {
+            const float bound = shift[i-dir].norm()+0.12f*step;
+            if (shift[i].norm() > bound) shift[i] *= bound/shift[i].norm();
+        }
+    }
+    float peak = 0;
+    for (int i = 1; i < n; ++i) {
+        if ((shift[i]-shift[i-1]).squaredNorm() == 0) continue;
+        const float ds = (at(i)-at(i-1)+shift[i]-shift[i-1]).norm();
+        if (ds < 0.5f*step || ds > 1.25f*step) return 0;
+        peak = std::max(peak,shift[i].norm());
+    }
+    if (peak > 0) {
+        for (int i = 1; i+1 < n; ++i) path[i].getVector3fMap() += shift[i];
+        std::cout << "Section: registered " << W*D << " x " << H*D << ", max shift=" << peak << std::endl;
+    }
+    return peak;
+}
+
 // 短件缺少固定的四折点时，另行核对真实端部覆盖，防止平滑将跨臂长弦伪装成收口。
 static bool supportedBends(const Cloud& path, const Cloud::ConstPtr& scan, const Vec& axis, float d) {
     if (path.size() < 4 || !scan || scan->empty()) return false;
@@ -5082,9 +5553,9 @@ static void prepareOutput() {
     clean("out/13_ori_wires", std::regex(R"(ori_wire_\d+\.pcd)"));
 }
 
-// 两轮共用总超时。密集重算只用于第一轮未能恢复的长线包。
+// 各轮共用总超时。密集重算只用于第一轮未能恢复的长线包。
 static Code calculatePass(Input input, Output& output, bool dense, bool& longPart,
-                          std::chrono::high_resolution_clock::time_point t0) {
+                          std::chrono::high_resolution_clock::time_point t0, bool moreSamples = false) {
     try {
         const geometry::Cloud::ConstPtr previous = dense ? output.wire_cloud : nullptr;
         // 固定随机种子：保证同一进程内多次调用（如 UI 连续点击运行）结果确定一致
@@ -5134,7 +5605,7 @@ static Code calculatePass(Input input, Output& output, bool dense, bool& longPar
 
         // 保留固定随机序列。无效扫描点不应进入体素、PCA 或近邻搜索。
         pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>);
-        const double ratio = 0.35;
+        const double ratio = moreSamples ? 0.70 : 0.35;
         cloud->reserve(static_cast<size_t>(input.cloud->size() * ratio));
         for (const auto& p : *input.cloud) {
             if (static_cast<double>(rand()) / RAND_MAX < ratio && pcl::isFinite(p))
@@ -5785,14 +6256,35 @@ static Code calculatePass(Input input, Output& output, bool dense, bool& longPar
             if (shift > 0) std::cout << "Section: max dz=" << shift << std::endl;
         }
 
+        if (longPart && dense && !shortBends && input.remove_plane_fit_threshold <= 0) {
+            geometry::Cloud candidate = *merged_cloud;
+            const float tip = geometry::registerSteepTip(candidate, *input.cloud, axis, diagonal, input.insert_dis);
+            if (tip > 0 && shape.validate(candidate)) {
+                merged_cloud->swap(candidate);
+                std::cout << "Section: free tip shift=" << tip << std::endl;
+            }
+        }
         geometry::Cloud beforeRefinement = *merged_cloud;
         const float advance = geometry::refineCap(*merged_cloud, *wire_cloud_clu, axis, diagonal, input.insert_dis);
         if (advance > 0) std::cout << "Section: cap advance=" << advance << std::endl;
+        const float recovery = shortBends ? 0.f : geometry::recoverSparseCap(
+            *merged_cloud, *wire_cloud_clu, *input.cloud, axis, diagonal, input.insert_dis);
+        if (recovery < 0) return failWithError(input, output, "闭合端连续缺扫，原始扫描不足以确认外缘。", 12);
+        if (recovery > 0) std::cout << "Section: cap recovery=" << recovery << std::endl;
         geometry::Cloud beforeShoulders;
         if (compact && !openScan) beforeShoulders = *merged_cloud;
         const float shoulderShift = geometry::centerShoulders(*merged_cloud, wire_cloud_clu, axis, diagonal, input.insert_dis);
         if (shoulderShift > 0) std::cout << "Section: shoulder shift=" << shoulderShift << std::endl;
-        const bool refined = advance > 0 || shoulderShift > 0;
+        float registration = 0;
+        if (!shortBends) {
+            geometry::Cloud candidate = *merged_cloud;
+            registration = geometry::registerProfiles(candidate,
+                input.cloud->size() <= 1000000 ? input.cloud : wire_cloud_clu,
+                axis, input.wire_width, input.wire_length, input.insert_dis);
+            if (registration > 0 && shape.validate(candidate)) merged_cloud->swap(candidate);
+            else registration = 0;
+        }
+        const bool refined = advance > 0 || shoulderShift > 0 || recovery > 0 || registration > 0;
 
         if(input.savePCD && !merged_cloud->empty()){
             pcl::io::savePCDFile("out/17_merged_cloud.pcd", *merged_cloud);
@@ -5911,6 +6403,12 @@ Code CalculatePath(const Input& input, Output& output) {
     if (code == Code::ComputeError && longPart && output.error_code >= 8 && output.error_code <= 13) {
         std::cout << "Dense retry: " << output.error_code << " " << output.errorString << std::endl;
         code = calculatePass(input, output, true, longPart, start);
+        // 稀疏输入在首轮随机抽样后可能仅剩少量截面。仅在长件形状检查失败时
+        // 再扩大一次样本，不放宽形状、分段、39 点或总时限的校验。
+        if (code == Code::ComputeError && output.error_code == 12 && input.cloud->size() < 1000000) {
+            std::cout << "Sparse support retry" << std::endl;
+            code = calculatePass(input, output, true, longPart, start, true);
+        }
     }
     if (code != Code::Success) {
         output.paths.clear();
