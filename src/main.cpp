@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <string>
 
 // 辅助函数：将点云转换为向量格式用于打印
 std::vector<std::vector<std::vector<double>>> cloudsToVector(const std::vector<pcl::PointCloud<pcl::PointXYZ>::Ptr>& clouds) {
@@ -80,12 +81,16 @@ void showPointClouds(const std::vector<pcl::PointCloud<pcl::PointXYZ>::Ptr>& clo
 
 int main(int argc, char* argv[]) {
     // 检查参数数量
-    if (argc != 2 && argc != 4) {
-        std::cerr << "Usage: " << argv[0] << " <PLY_file_path> [wire_width_mm wire_length_mm]" << std::endl;
+    const bool nonstandard = argc == 5 && std::string(argv[4]) == "--nonstandard";
+    const bool catalog = argc == 5 && std::string(argv[4]) == "--catalog";
+    if (argc != 2 && argc != 4 && !nonstandard && !catalog) {
+        std::cerr << "Usage: " << argv[0] << " <PLY_file_path> [wire_width_mm wire_length_mm [--nonstandard|--catalog]]" << std::endl;
         return -1;
     }
     WireDetection::Input input;
-    if (argc == 4) {
+    input.nonstandard_section = !catalog;
+    std::cout << "Section mode: " << (catalog ? "catalog" : "nonstandard") << std::endl;
+    if (argc >= 4) {
         auto dimension = [](const char* value) {
             char* end = nullptr;
             const float parsed = std::strtof(value, &end);
